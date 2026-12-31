@@ -13,7 +13,7 @@
     background: rgba(20,24,36,.75); color: #e6ebf7; border: 1px solid rgba(255,255,255,.18); border-radius: 8px;
     font: 14px system-ui, sans-serif;
   }
-  #reset { margin-left: auto; }
+  #callDog { margin-left: auto; }
   select { background: #1a1f2e; color: #e6ebf7; border: 0; border-radius: 4px; padding: 8px; font: inherit; cursor: pointer; }
   label {
     pointer-events: auto; display: flex; align-items: center; gap: 8px; padding: 0 16px;
@@ -25,7 +25,7 @@
 </head>
 <body>
 <canvas id="c" aria-label="Snow game: move to collect snow into balls, click to drop, stack three into a snowman"></canvas>
-<nav id="nav"><label>Background <select id="scene"></select></label><label>Snow speed <input id="speed" type="range" min="0.2" max="3" step="0.1" value="1"></label><button id="reset">Start over</button></nav>
+<nav id="nav"><label>Background <select id="scene"></select></label><label>Snow speed <input id="speed" type="range" min="0.2" max="3" step="0.1" value="1"></label><button id="callDog">Call the dog</button><button id="reset">Start over</button></nav>
 <script>
 const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
@@ -289,7 +289,7 @@ function release() {
 addEventListener('pointerup', e => { if (e.pointerType === 'touch') release(); });
 
 document.getElementById('reset').onclick = () => {
-  stacks = []; falling = []; powder = []; held = null; droppedAt = { ...pointer };
+  stacks = []; falling = []; powder = []; debris = []; dog = null; dogWait = nextVisit(); held = null; droppedAt = { ...pointer };
   snow = []; resize();
 };
 
@@ -363,6 +363,8 @@ function update(t) {
     }
   }
 
+  updateDog();
+
   for (let k = falling.length - 1; k >= 0; k--) {
     const b = falling[k];
     b.vy = (b.vy + .45) * .995;
@@ -418,6 +420,225 @@ function update(t) {
     s.x = Math.max(b.r, Math.min(W - b.r, s.x + s.vx));
     b.angle += s.vx / b.r;
   }
+}
+
+// ---------- The dog ----------
+const dogArt = { run: image('dog-run'), act: image('dog-act'), walk: image('dog-walk') };
+const RUN = [[52, 136, 395, 256], [523, 125, 426, 275], [1012, 121, 489, 239], [37, 637, 446, 269], [546, 641, 432, 260], [1049, 638, 439, 250]];   // where each pose sits in its sheet
+const ACT = [[52, 134, 396, 259], [524, 122, 427, 274], [1014, 123, 480, 239], [59, 627, 365, 300], [566, 619, 328, 309], [1042, 606, 446, 322]];
+const WALK = [[46, 132, 401, 262], [521, 128, 429, 260], [1025, 123, 464, 267], [44, 638, 440, 262], [545, 667, 420, 231], [1073, 606, 417, 294]];
+const SNIFF = 4, BOW = 5;          // in the walk sheet, after its four steps
+const CROUCH = 0, LEAP = 1, SLAM = 2, SIT = 3, WAG = 4, SHAKE = 5;
+let dog = null, debris = [], dogWait = 0;
+const nextVisit = () => 60 * (25 + Math.random() * 30);   // frames: every 25 to 55 seconds
+dogWait = nextVisit();
+
+const snowmen = () => stacks.filter(s => s.balls.length > 1);
+const pick = list => list[Math.random() * list.length | 0];
+
+function callDog() {
+  if (dog) return;
+  const tallest = Math.max(0, ...snowmen().map(t => centers(t)[0].y + t.balls[0].r - centers(t).at(-1).y));
+  const size = Math.max(170, Math.min(320, tallest ? tallest * 1.4 : 200));
+  const dir = Math.random() < .5 ? 1 : -1;
+  dog = { x: dir > 0 ? -size * .7 : W + size * .7, y: 0, vx: 0, dir, size, travel: 0, t: 0,
+          left: 6 + (Math.random() * 5 | 0), smashed: 0, queue: [] };
+  dog.y = surface(dog.x);
+  begin({ state: 'go', gait: 'run', tx: W * (.2 + Math.random() * .6) });
+}
+document.getElementById('callDog').onclick = callDog;
+
+function begin(action) {
+  Object.assign(dog, { t: 0, hit: false }, action);
+  if (dog.state === 'leap' || dog.state === 'hop') dog.from = dog.x;
+}
+
+const anywhere = () => {      // somewhere a fair distance from where he is now
+  let x;
+  do x = W * (.08 + Math.random() * .84); while (Math.abs(x - dog.x) < W * .15);
+  return x;
+};
+const between = (a, b) => a + Math.random() * (b - a) | 0;
+
+// Stalk a snowman: trot up, play-bow at it, then pounce
+function planAttack(target) {
+  const side = dog.x < target.x ? 1 : -1;
+  dog.smashed++;
+  return [
+    { state: 'go', gait: 'walk', tx: target.x - side * dog.size * 1.05 },
+    { state: 'bow', length: between(50, 100), face: side },
+    { state: 'leap', target },
+    { state: 'sniff', length: between(70, 130) },
+  ];
+}
+
+// What a dog does next is up to the dog
+function decide() {
+  if (dog.queue.length) return begin(dog.queue.shift());
+  const targets = snowmen();
+  if (--dog.left <= 0) {
+    if (targets.length && !dog.smashed) dog.queue = planAttack(pick(targets));
+    else dog.queue = [{ state: 'go', gait: Math.random() < .5 ? 'run' : 'walk', leaving: true, tx: dog.x < W / 2 ? -dog.size : W + dog.size }];
+    return begin(dog.queue.shift());
+  }
+  const sniff = () => ({ state: 'sniff', length: between(80, 200) });
+  const sit = () => ({ state: 'sit', length: between(90, 220) });
+  const choices = [
+    [3, () => [{ state: 'go', gait: 'walk', tx: anywhere() }, sniff()]],
+    [2, () => [{ state: 'go', gait: 'run', tx: anywhere() }]],
+    [1, () => [{ state: 'go', gait: 'run', tx: anywhere() }, { state: 'go', gait: 'run', tx: anywhere() }, { state: 'go', gait: 'run', tx: anywhere() }, sit()]],   // zoomies
+    [2, () => [sniff()]],
+    [1.5, () => [sit()]],
+    [1, () => [{ state: 'bow', length: between(50, 110) }, { state: 'hop' }]],
+    [.7, () => [{ state: 'shake', length: 60 }]],
+    [targets.length && dog.smashed < 2 ? 1.5 : 0, () => planAttack(pick(targets))],
+    [held && held.r >= MIN_R ? 6 : 0, () => [{ state: 'go', gait: 'run', tx: held ? held.x : anywhere() }, { state: 'hop' }]],   // fetch!
+  ];
+  let roll = Math.random() * choices.reduce((n, c) => n + c[0], 0);
+  dog.queue = choices.find(c => (roll -= c[0]) <= 0)[1]();
+  begin(dog.queue.shift());
+}
+
+// Knock a snowman over: its balls burst and its things go flying
+function smash(stack, dir) {
+  const c = centers(stack), head = c.at(-1), look = stack.look;
+  const toss = (img, crop, w, h, y) => debris.push({
+    img, crop, w, h, x: head.x, y, vx: dir * (2 + Math.random() * 5), vy: -5 - Math.random() * 6,
+    angle: 0, spin: (Math.random() - .5) * .3, life: 300
+  });
+  if (look) {
+    toss(art.arm, [28, 336, 971, 368], head.r * 2.4, head.r * .9, head.y + head.r);
+    toss(art.arm, [28, 336, 971, 368], head.r * 2.4, head.r * .9, head.y + head.r);
+    if (!look.wig) {
+      toss(scarfArt(look.scarf), [85, 260, 852, 742], head.r * 1.7, head.r * 1.4, head.y + head.r * .6);
+      toss(art.carrot, [240, 405, 773, 320], head.r, head.r * .42, head.y);
+      if (look.cap) toss(art.hat, [74, 19, 868, 981], head.r * 1.6, head.r * 1.8, head.y - head.r);
+    }
+  }
+  while (stack.balls.length) crush(stack);
+}
+
+function updateDog() {
+  for (let i = debris.length - 1; i >= 0; i--) {
+    const d = debris[i];
+    const floor = surface(d.x) - d.h * .25;
+    d.vy += .35; d.x += d.vx; d.y += d.vy; d.angle += d.spin;
+    if (d.y > floor) { d.y = floor; d.vx *= .8; d.vy *= -.25; d.spin *= .6; }
+    if (--d.life <= 0) debris.splice(i, 1);
+  }
+
+  if (!dog) {
+    if (--dogWait <= 0) callDog();
+    return;
+  }
+  dog.t++;
+  let hopHeight = 0;
+
+  if (dog.state === 'go') {
+    const ahead = dog.tx - dog.x;
+    if (ahead) dog.dir = Math.sign(ahead);
+    const top = dog.size * (dog.gait === 'run' ? .032 : .0085);
+    // build up speed, and slow down on arrival (unless heading off screen)
+    const wanted = dog.dir * (dog.leaving ? top : Math.min(top, Math.abs(ahead) * .09 + .5));
+    dog.vx += (wanted - dog.vx) * .09;
+    dog.x += dog.vx;
+    dog.travel += Math.abs(dog.vx);
+    if (dog.t % (dog.gait === 'run' ? 7 : 18) === 0) {      // paw prints
+      const j = column(dog.x - dog.dir * dog.size * .2);
+      for (let k = j - 1; k <= j + 1; k++) if (snow[k] > 4) snow[k] -= dog.gait === 'run' ? 2.5 : 1.2;
+      if (dog.gait === 'run') spray(dog.x - dog.dir * dog.size * .3, surface(dog.x), 4, 2.5);
+    }
+    if (dog.leaving) {
+      if (dog.x < -dog.size * .8 || dog.x > W + dog.size * .8) { dog = null; dogWait = nextVisit(); return; }
+    } else if (Math.abs(dog.tx - dog.x) < 6 || dog.t > 600) { dog.vx = 0; decide(); }
+  } else if (dog.state === 'leap') {
+    if (!stacks.includes(dog.target)) { decide(); return; }
+    const u = Math.min(1, dog.t / 40);
+    dog.dir = Math.sign(dog.target.x - dog.from) || dog.dir;
+    dog.x = dog.from + (dog.target.x - dog.from) * u;
+    hopHeight = Math.sin(Math.PI * u) * dog.size * .6;
+    if (!dog.hit && u > .7) { dog.hit = true; smash(dog.target, dog.dir); }
+    if (u === 1) { spray(dog.x, surface(dog.x), 35, 5); dent(dog.x, dog.size * .2, 7); decide(); }
+  } else if (dog.state === 'hop') {
+    const u = Math.min(1, dog.t / 34);
+    dog.x += dog.dir * dog.size * .008;
+    hopHeight = Math.sin(Math.PI * u) * dog.size * .45;
+    const jaws = { x: dog.x + dog.dir * dog.size * .4, y: surface(dog.x) - hopHeight - dog.size * .45 };
+    if (held && Math.hypot(held.x - jaws.x, held.y - jaws.y) < held.r + dog.size * .22) {   // got your snowball
+      spray(held.x, held.y, 40, 4);
+      held = null;
+      droppedAt = { ...pointer };
+    }
+    if (u === 1) { spray(dog.x, surface(dog.x), 10, 3); decide(); }
+  } else {
+    dog.vx = 0;
+    if (dog.face) dog.dir = dog.face;
+    if (dog.state === 'sniff' && dog.t % 40 > 26 && dog.t % 4 === 0) {   // a bit of digging
+      spray(dog.x + dog.dir * dog.size * .35, surface(dog.x), 3, 3);
+      const j = column(dog.x + dog.dir * dog.size * .35);
+      if (snow[j] > 6) snow[j] -= 1;
+    }
+    if (dog.state === 'shake' && dog.t % 4 === 0) spray(dog.x + (Math.random() - .5) * dog.size * .6, surface(dog.x) - dog.size * .45, 3, 4);
+    if (dog.t > dog.length) { dog.face = 0; decide(); }
+  }
+  if (dog) dog.y = surface(dog.x) - hopHeight;
+}
+
+function drawDog() {
+  for (const d of debris) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, d.life / 60);
+    part(d.img, d.crop, d.x, d.y, d.w, d.h, d.angle);
+    ctx.restore();
+  }
+  if (!dog) return;
+  let sheet = dogArt.act, box, tilt = 0, bob = 0, shift = 0, stretch = 1;
+  if (dog.state === 'go' && dog.gait === 'run') {
+    sheet = dogArt.run;
+    box = RUN[Math.floor(dog.travel / (dog.size * .2)) % RUN.length];
+    bob = -Math.abs(Math.sin(dog.travel / (dog.size * .2 * RUN.length) * Math.PI * 2)) * dog.size * .05;
+  } else if (dog.state === 'go') {
+    sheet = dogArt.walk;
+    box = WALK[Math.floor(dog.travel / (dog.size * .1)) % 4];
+    bob = -Math.abs(Math.sin(dog.travel / (dog.size * .2) * Math.PI)) * dog.size * .012;
+  } else if (dog.state === 'leap' || dog.state === 'hop') {
+    const u = dog.t / (dog.state === 'leap' ? 40 : 34);
+    box = ACT[u < .15 ? CROUCH : u < .65 ? LEAP : SLAM];
+    tilt = (u - .5) * .5;
+  } else if (dog.state === 'sit') {
+    box = ACT[Math.floor(dog.t / 22) % 3 ? SIT : WAG];
+    stretch = 1 + Math.sin(dog.t / 5) * .008;          // panting
+  } else if (dog.state === 'sniff') {
+    sheet = dogArt.walk;
+    box = WALK[SNIFF];
+    shift = Math.sin(dog.t / 7) * 2.5;
+    tilt = Math.sin(dog.t / 11) * .02;
+  } else if (dog.state === 'bow') {
+    sheet = dogArt.walk;
+    box = WALK[BOW];
+    tilt = Math.sin(dog.t / 4) * .025;                  // wiggling with excitement
+  } else {
+    box = ACT[SHAKE];
+    tilt = Math.sin(dog.t * 1.3) * .07;
+    shift = Math.sin(dog.t * 1.9) * 3;
+  }
+  if (!ready(sheet)) return;
+  const k = dog.size / Math.max(...RUN.map(b => b[2]));   // same scale for every pose
+  const w = box[2] * k, h = box[3] * k;
+
+  const ground = surface(dog.x), air = Math.max(0, ground - dog.y);
+  ctx.save();
+  ctx.translate(dog.x, ground + 2);
+  ctx.scale(1, .14);
+  circle(0, 0, w * .36 / (1 + air / 150), 'rgba(50,70,120,.3)');
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(dog.x + shift, dog.y + bob + dog.size * .05 - h * stretch / 2);
+  ctx.scale(dog.dir, stretch);
+  ctx.rotate(tilt);
+  ctx.drawImage(sheet, ...box, -w / 2, -h / 2, w, h);
+  ctx.restore();
 }
 
 // ---------- Draw ----------
@@ -505,12 +726,13 @@ let hatTurn = 0;    // every other finished snowman gets a cap
 const SCARVES = [null, '#d63b3b', '#2f6fd6', '#8a4bd1', '#e0559b', '#f08a1d', '#3f9e3f'];
 let lastScarf = -1;
 function newLook() {
+  const face = (Math.random() * 3 | 0) - 1;     // looking left, ahead or right
   let k;
   do k = Math.random() * SCARVES.length | 0; while (k === lastScarf);
   lastScarf = k;
   // now and then: the split-wig holiday singer look
-  if (Math.random() < .25) return { wig: true };
-  return { scarf: SCARVES[k], cap: hatTurn++ % 2 === 0, buttons: 2 + (Math.random() * 2 | 0) };
+  if (Math.random() < .25) return { face, wig: true };
+  return { face, scarf: SCARVES[k], cap: hatTurn++ % 2 === 0, buttons: 2 + (Math.random() * 2 | 0) };
 }
 
 // The scarf art recolored, keeping its knit and shading
@@ -561,7 +783,7 @@ function lights(x1, y1, x2, y2, sag, size) {
   }
 }
 
-function wigSnowman(c) {
+function wigSnowman(c, face = 0) {
   const head = c.at(-1), body = c.at(-2), r = head.r;
   const len = body.r * 1.9, lift = 1;            // arms raised high
   const tips = [-1, 1].map(side => {
@@ -575,7 +797,7 @@ function wigSnowman(c) {
   lights(body.x - body.r, body.y + body.r * .1, body.x + body.r, body.y + body.r * .55, body.r * .35, size);
 
   // the wig: two colors, blunt cut, with a window for the mouth
-  const { x, y } = head;
+  const x = head.x + face * r * .18, y = head.y;
   const top = y - r * .6, end = y + r * 1.3;
   for (const [side, color, dark] of [[-1, '#ee1230', '#b80a22'], [1, '#129a24', '#0b7018']]) {
     const px = f => x + side * r * f;
@@ -620,18 +842,22 @@ function wigSnowman(c) {
 }
 
 function snowman(c, look) {
-  if (look.wig) return wigSnowman(c);
+  if (look.wig) return wigSnowman(c, look.face);
   const head = c.at(-1), body = c.at(-2), r = head.r;   // works with 2 balls or 3
+  const face = look.face ?? 1;
   for (const side of [-1, 1]) {   // arms go behind the body
     const len = body.r * 1.7;
     part(art.arm, [28, 336, 971, 368], body.x + side * body.r * .7, body.y, len, len * .38, -.4, side, 0, .6);
   }
   fused(c);
-  for (const dy of [0, .3, .6].slice(0, look.buttons)) circle(body.x, body.y + body.r * dy, body.r * .08, '#242833');
-  part(scarfArt(look.scarf), [85, 260, 852, 742], head.x, head.y + r * .55, r * 1.9, r * 1.55, 0, 1, .5, 0);
-  circle(head.x - r * .32, head.y - r * .12, r * .11, '#1d2029');
-  circle(head.x + r * .32, head.y - r * .12, r * .11, '#1d2029');
-  part(art.carrot, [240, 405, 773, 320], head.x, head.y + r * .16, r * 1.05, r * .43, .1, 1, .08, .5);
+  for (const dy of [0, .3, .6].slice(0, look.buttons)) circle(body.x + body.r * .28 * face, body.y + body.r * dy, body.r * .08, '#242833');
+  const turn = head.x + face * r * .25;
+  part(scarfArt(look.scarf), [85, 260, 852, 742], head.x + face * r * .12, head.y + r * .55, r * 1.9, r * 1.55, 0, face || 1, .5, 0);
+  circle(turn - r * .32, head.y - r * .12, r * .11, '#1d2029');
+  circle(turn + r * .32, head.y - r * .12, r * .11, '#1d2029');
+  // the nose points where the head looks; seen from the front it is foreshortened
+  if (face) part(art.carrot, [240, 405, 773, 320], turn, head.y + r * .16, r * 1.05, r * .43, .1, face, .08, .5);
+  else part(art.carrot, [240, 405, 773, 320], head.x, head.y + r * .1, r * .6, r * .4, 1.35, 1, .1, .5);
   if (look.cap) part(art.hat, [74, 19, 868, 981], head.x, head.y - r * .42, r * 1.7, r * 1.9, -.08, 1, .5, .9);
 }
 
@@ -670,6 +896,7 @@ function draw() {
     ctx.restore();
   }
 
+  drawDog();
   for (const b of falling) ball(b);
   for (const p of powder) circle(p.x, p.y, p.r, '#f4f7ff');
   if (held) {

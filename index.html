@@ -34,7 +34,6 @@ const COL = 4;          // width of one snow column (px)
 const MAX_DEPTH = 48;   // deepest falling snow can pile
 const REPOSE = COL * .7; // steepest step between columns before snow slides
 const MIN_R = 9;
-const MAX_R = 62;
 
 // ---------- Art ----------
 function image(name) { const i = new Image(); i.src = `assets/${name}.webp`; return i; }
@@ -313,7 +312,7 @@ function update(t) {
     held.angle += dx / held.r * (rolling ? 1 : .15);
 
     // Rolling picks snow up off the ground and leaves a track
-    if (rolling && dx !== 0 && held.r < MAX_R) {
+    if (rolling && dx !== 0) {
       const reach = Math.ceil(held.r * .6 / COL);
       const i = column(held.x);
       for (let j = i - reach; j <= i + reach; j++) {
@@ -322,7 +321,7 @@ function update(t) {
         snow[j] -= take;
         held.area += take * COL * .8;
       }
-      held.r = Math.min(MAX_R, Math.sqrt(held.area / Math.PI));
+      held.r = Math.sqrt(held.area / Math.PI);
       if (Math.abs(dx) > 5) spray(held.x - Math.sign(dx) * held.r * .6, surface(held.x), 1, 2);
     }
     lastHeldX = held.x; lastHeldY = held.y;
@@ -342,7 +341,7 @@ function update(t) {
 
     if (held && f.z > .5 && Math.hypot(f.x - held.x, f.y - held.y) < held.r + 14) {
       held.area += 45;
-      held.r = Math.max(held.r, Math.min(MAX_R, Math.sqrt(held.area / Math.PI)));
+      held.r = Math.max(held.r, Math.sqrt(held.area / Math.PI));
       Object.assign(f, newFlake(false));
     } else if (f.z > .55 && f.y >= surface(f.x)) {
       deposit(f.x, .2 * f.z);
@@ -492,7 +491,7 @@ function fused(c) {
 }
 
 function part(img, crop, x, y, w, h, angle = 0, flip = 1, ax = .5, ay = .5) {
-  if (!ready(img)) return;
+  if (img instanceof Image && !ready(img)) return;
   ctx.save();
   ctx.translate(x, y);
   ctx.scale(flip, 1);
@@ -502,19 +501,138 @@ function part(img, crop, x, y, w, h, angle = 0, flip = 1, ax = .5, ay = .5) {
 }
 
 let hatTurn = 0;    // every other finished snowman gets a cap
-function snowman(c, hasCap) {
-  const [base, body, head] = c, r = head.r;
+// Each snowman gets its own look: scarf color, number of buttons, and a cap for every other one
+const SCARVES = [null, '#d63b3b', '#2f6fd6', '#8a4bd1', '#e0559b', '#f08a1d', '#3f9e3f'];
+let lastScarf = -1;
+function newLook() {
+  let k;
+  do k = Math.random() * SCARVES.length | 0; while (k === lastScarf);
+  lastScarf = k;
+  // now and then: the split-wig holiday singer look
+  if (Math.random() < .25) return { wig: true };
+  return { scarf: SCARVES[k], cap: hatTurn++ % 2 === 0, buttons: 2 + (Math.random() * 2 | 0) };
+}
+
+// The scarf art recolored, keeping its knit and shading
+const tinted = new Map();
+function scarfArt(color) {
+  if (!color || !ready(art.scarf)) return art.scarf;
+  if (!tinted.has(color)) {
+    const c = document.createElement('canvas');
+    c.width = art.scarf.naturalWidth; c.height = art.scarf.naturalHeight;
+    const x = c.getContext('2d');
+    x.drawImage(art.scarf, 0, 0);
+    x.globalCompositeOperation = 'color';
+    x.fillStyle = color;
+    x.fillRect(0, 0, c.width, c.height);
+    x.globalCompositeOperation = 'destination-in';
+    x.drawImage(art.scarf, 0, 0);
+    tinted.set(color, c);
+  }
+  return tinted.get(color);
+}
+
+function shape(color, draw) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  draw();
+  ctx.fill();
+}
+
+// A sagging wire with glowing bulbs
+function lights(x1, y1, x2, y2, sag, size) {
+  const mx = (x1 + x2) / 2, my = (y1 + y2) / 2 + sag;
+  ctx.strokeStyle = '#39413f';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.quadraticCurveTo(mx, my, x2, y2);
+  ctx.stroke();
+  const colors = ['255,70,80', '255,210,60', '70,150,255', '235,90,220'];
+  for (let i = 1; i < 8; i++) {
+    const t = i / 8, u = 1 - t;
+    const x = u * u * x1 + 2 * u * t * mx + t * t * x2;
+    const y = u * u * y1 + 2 * u * t * my + t * t * y2 + size;
+    const rgb = colors[i % colors.length];
+    const twinkle = .28 + .2 * Math.sin(performance.now() / 260 + i * 2 + x1);
+    circle(x, y, size * 3, `rgba(${rgb},${twinkle * .5})`);
+    circle(x, y, size * 1.8, `rgba(${rgb},${twinkle})`);
+    circle(x, y, size, `rgb(${rgb})`);
+  }
+}
+
+function wigSnowman(c) {
+  const head = c.at(-1), body = c.at(-2), r = head.r;
+  const len = body.r * 1.9, lift = 1;            // arms raised high
+  const tips = [-1, 1].map(side => {
+    part(art.arm, [28, 336, 971, 368], body.x + side * body.r * .65, body.y - body.r * .1, len, len * .38, -lift, side, 0, .6);
+    return { x: body.x + side * (body.r * .65 + Math.cos(lift) * len * .8), y: body.y - body.r * .1 - Math.sin(lift) * len * .8 };
+  });
+  fused(c);
+  const size = Math.max(1.6, body.r * .06);
+  const base = c[0];
+  for (const [i, side] of [-1, 1].entries()) lights(tips[i].x, tips[i].y, base.x + side * base.r * .95, base.y, body.r * .5, size);
+  lights(body.x - body.r, body.y + body.r * .1, body.x + body.r, body.y + body.r * .55, body.r * .35, size);
+
+  // the wig: two colors, blunt cut, with a window for the mouth
+  const { x, y } = head;
+  const top = y - r * .6, end = y + r * 1.3;
+  for (const [side, color, dark] of [[-1, '#ee1230', '#b80a22'], [1, '#129a24', '#0b7018']]) {
+    const px = f => x + side * r * f;
+    shape(color, () => {
+      ctx.moveTo(x, top - r * .35);
+      ctx.quadraticCurveTo(px(1.05), top - r * .35, px(1.1), top + r * .4);
+      ctx.lineTo(px(1.25), end);
+      for (let k = 0; k <= 8; k++) ctx.lineTo(px(1.25 - k * .085), end + (k % 2 ? r * .09 : 0));
+      ctx.lineTo(px(.55), y + r * .02);
+      ctx.lineTo(x, y - r * .08);
+    });
+    ctx.strokeStyle = dark;
+    ctx.lineWidth = Math.max(1, r * .035);
+    for (const f of [.2, .4, .65, .85, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(px(f * .9), top);
+      ctx.lineTo(px(f * 1.1), f < .55 ? y - r * .2 : end - r * .1);
+      ctx.stroke();
+    }
+    // half of the little smile
+    ctx.strokeStyle = color;
+    ctx.lineWidth = r * .11;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x, y + r * .56);
+    ctx.quadraticCurveTo(px(.2), y + r * .56, px(.3), y + r * .36);
+    ctx.stroke();
+  }
+
+  // Santa hat
+  const brim = y - r * .72;
+  shape('#e3202f', () => {
+    ctx.moveTo(x - r * .9, brim);
+    ctx.bezierCurveTo(x - r * .75, brim - r * 1.5, x - r * .1, brim - r * 1.75, x + r * .55, brim - r * 1.45);
+    ctx.quadraticCurveTo(x + r * 1.25, brim - r * 1.1, x + r * 1.45, brim - r * .35);
+    ctx.lineTo(x + r * 1.1, brim - r * .3);
+    ctx.quadraticCurveTo(x + r * .95, brim - r * .8, x + r * .7, brim - r * .85);
+    ctx.lineTo(x + r * .9, brim);
+  });
+  shape('#fbfcff', () => ctx.roundRect(x - r * 1.05, brim - r * .2, r * 2.1, r * .45, r * .2));
+  circle(x + r * 1.32, brim - r * .2, r * .3, '#fbfcff');
+}
+
+function snowman(c, look) {
+  if (look.wig) return wigSnowman(c);
+  const head = c.at(-1), body = c.at(-2), r = head.r;   // works with 2 balls or 3
   for (const side of [-1, 1]) {   // arms go behind the body
     const len = body.r * 1.7;
     part(art.arm, [28, 336, 971, 368], body.x + side * body.r * .7, body.y, len, len * .38, -.4, side, 0, .6);
   }
   fused(c);
-  for (const dy of [0, .3, .6]) circle(body.x, body.y + body.r * dy, body.r * .08, '#242833');
-  part(art.scarf, [85, 260, 852, 742], head.x, head.y + r * .55, r * 1.9, r * 1.55, 0, 1, .5, 0);
+  for (const dy of [0, .3, .6].slice(0, look.buttons)) circle(body.x, body.y + body.r * dy, body.r * .08, '#242833');
+  part(scarfArt(look.scarf), [85, 260, 852, 742], head.x, head.y + r * .55, r * 1.9, r * 1.55, 0, 1, .5, 0);
   circle(head.x - r * .32, head.y - r * .12, r * .11, '#1d2029');
   circle(head.x + r * .32, head.y - r * .12, r * .11, '#1d2029');
   part(art.carrot, [240, 405, 773, 320], head.x, head.y + r * .16, r * 1.05, r * .43, .1, 1, .08, .5);
-  if (hasCap) part(art.hat, [74, 19, 868, 981], head.x, head.y - r * .42, r * 1.7, r * 1.9, -.08, 1, .5, .9);
+  if (look.cap) part(art.hat, [74, 19, 868, 981], head.x, head.y - r * .42, r * 1.7, r * 1.9, -.08, 1, .5, .9);
 }
 
 function draw() {
@@ -534,7 +652,7 @@ function draw() {
 
   for (const s of stacks) {
     const c = centers(s);
-    if (c.length === 3) snowman(c, s.cap ??= hatTurn++ % 2 === 0); else fused(c);
+    if (c.length >= 2) snowman(c, s.look ??= newLook()); else fused(c);
   }
 
   // drawn over the stacks so their bases are buried in it
@@ -565,7 +683,7 @@ function draw() {
 
   ctx.fillStyle = day ? '#2b3b60' : '#dde5f8';
   ctx.font = '15px system-ui, sans-serif';
-  ctx.fillText('Move to catch snow or roll it on the ground. Click to drop. Stack big, medium, small.', W / 2, Math.min(H - 24, ground + 96), W - 24);
+  ctx.fillText('Move to catch snow or roll it on the ground. Click to drop. Stack 2 or 3 balls to make a snowman.', W / 2, Math.min(H - 24, ground + 96), W - 24);
 }
 
 // Fixed 60 steps a second, so physics run the same on fast screens

@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snow Day</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07080d; }
+  canvas { display: block; touch-action: none; cursor: crosshair; user-select: none; }
+  nav { position: fixed; top: 16px; left: 16px; right: 16px; display: flex; flex-wrap: wrap; gap: 8px; pointer-events: none; }
+  button {
+    pointer-events: auto; padding: 8px 16px; cursor: pointer;
+    background: rgba(20,24,36,.75); color: #e6ebf7; border: 1px solid rgba(255,255,255,.18); border-radius: 8px;
+    font: 14px system-ui, sans-serif;
+  }
+  #reset { margin-left: auto; }
+  select { background: #1a1f2e; color: #e6ebf7; border: 0; border-radius: 4px; padding: 8px; font: inherit; cursor: pointer; }
+  label {
+    pointer-events: auto; display: flex; align-items: center; gap: 8px; padding: 0 16px;
+    background: rgba(20,24,36,.75); color: #e6ebf7; border: 1px solid rgba(255,255,255,.18); border-radius: 8px;
+    font: 14px system-ui, sans-serif;
+  }
+  input { accent-color: #7fd3c6; width: 120px; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Snow game: move to collect snow into balls, click to drop, stack three into a snowman"></canvas>
+<nav id="nav"><label>Background <select id="scene"></select></label><label>Snow speed <input id="speed" type="range" min="0.2" max="3" step="0.1" value="1"></label><button id="reset">Start over</button></nav>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const COL = 4;          // width of one snow column (px)
+const MAX_DEPTH = 48;   // deepest falling snow can pile
+const REPOSE = COL * .7; // steepest step between columns before snow slides
+const MIN_R = 9;
+const MAX_R = 62;
+
+// ---------- Art ----------
+function image(name) { const i = new Image(); i.src = `assets/${name}.webp`; return i; }
+const ready = i => i.complete && i.naturalWidth > 0;
+const art = Object.fromEntries(['snowball', 'scarf', 'hat', 'carrot', 'arm'].map(n => [n, image(n)]));
+const scenes = [
+  { id: 'background',  label: 'Village',      day: false },
+  { id: 'sakura',      label: 'Cherry blossom', day: true },
+  { id: 'japan-day',   label: 'Japan day',    day: true },
+  { id: 'japan-night', label: 'Japan night',  day: false },
+  { id: 'city-day',    label: 'City park day',   day: true },
+  { id: 'city-night',  label: 'City park night', day: false },
+];
+for (const s of scenes) s.img = image(s.id);
+let scene = scenes.find(s => s.id === localStorage.getItem('snow-scene')) || scenes[0];
+
+// Background dropdown
+const nav = document.getElementById('nav');
+const picker = document.getElementById('scene');
+for (const s of scenes) picker.add(new Option(s.label, s.id, false, s === scene));
+picker.onchange = () => {
+  scene = scenes.find(s => s.id === picker.value);
+  localStorage.setItem('snow-scene', scene.id);
+  picker.blur();
+};
+
+const slider = document.getElementById('speed');
+slider.value = localStorage.getItem('snow-speed') || 1;
+let speed = Number(slider.value);
+slider.oninput = () => {
+  speed = Number(slider.value);
+  localStorage.setItem('snow-speed', speed);
+};
+
+const snowArt = image('snow');
+let grain = null;   // the snow texture mirrored into a tile with no visible edges
+function makeGrain() {
+  const w = 512, h = 341, c = document.createElement('canvas');
+  c.width = w * 2; c.height = h * 2;
+  const x = c.getContext('2d');
+  for (const fx of [1, -1]) for (const fy of [1, -1]) {
+    x.setTransform(fx, 0, 0, fy, w, h);
+    x.drawImage(snowArt, 0, 0, w, h);
+  }
+  return ctx.createPattern(c, 'repeat');
+}
+const sparkles = Array.from({ length: 90 }, () => ({ u: Math.random(), depth: Math.random(), phase: Math.random() * 6.28 }));
+
+// The fallen snow: a soft drifted surface running down to the bottom of the screen
+function snowpack(day, t) {
+  // smooth the columns so the surface looks like powder rather than spikes
+  const pts = [];
+  for (let i = 0; i < snow.length + 2; i += 3) {
+    let sum = 0, n = 0;
+    for (let j = i - 3; j <= i + 3; j++) if (j >= 0 && j < snow.length) { sum += snow[j]; n++; }
+    const h = n ? sum / n : snow[snow.length - 1];
+    pts.push([i * COL, ground - h + Math.sin(i * .9) * .7 + Math.sin(i * .23) * 1.6]);
+  }
+  const crest = (dy = 0) => {
+    ctx.moveTo(-10, pts[0][1] + dy);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x, y] = pts[i], [nx, ny] = pts[i + 1];
+      ctx.quadraticCurveTo(x, y + dy, (x + nx) / 2, (y + ny) / 2 + dy);
+    }
+    ctx.lineTo(W + 20, pts[pts.length - 1][1] + dy);
+  };
+  const body = () => { ctx.beginPath(); crest(); ctx.lineTo(W + 20, H + 10); ctx.lineTo(-10, H + 10); ctx.closePath(); };
+
+  const g = ctx.createLinearGradient(0, ground - MAX_DEPTH, 0, H);
+  const stops = day ? ['#ffffff', '#eaf1fc', '#b9cbe8'] : ['#dbe6fb', '#8ea4d0', '#26345c'];
+  stops.forEach((c, i) => g.addColorStop([0, .3, 1][i], c));
+  ctx.save();
+  body();
+  ctx.shadowColor = day ? 'rgba(255,255,255,.9)' : 'rgba(205,220,255,.55)';
+  ctx.shadowBlur = 7;                       // powdery, not a hard cut-out edge
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  body();
+  ctx.clip();
+  if (ready(snowArt)) {
+    grain ||= makeGrain();
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.globalAlpha = day ? .75 : .65;
+    ctx.fillStyle = grain;
+    ctx.fillRect(0, ground - MAX_DEPTH - 10, W, H);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+  // light catching the crest, with a soft hollow of shade under it
+  for (const [dy, width, color] of [
+    [1, 2, 'rgba(255,255,255,.45)'], [4, 7, 'rgba(255,255,255,.2)'], [9, 12, 'rgba(255,255,255,.1)'],
+    [24, 18, 'rgba(90,120,180,.08)'], [28, 34, 'rgba(90,120,180,.07)']]) {
+    ctx.beginPath();
+    crest(dy);
+    ctx.lineWidth = width;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+  }
+  for (const s of sparkles) {
+    const x = s.u * W, y = surface(x) + 4 + s.depth * s.depth * (H - ground);
+    const glint = Math.sin(t / 700 + s.phase * 5);
+    if (glint > .6) circle(x, y, .6 + glint * .7, `rgba(255,255,255,${(glint - .6) * 2})`);
+  }
+  ctx.restore();
+}
+
+// ---------- World ----------
+let W, H, ground, snow = [], flakes = [];
+let stacks = [];        // { x, vx, balls: [{ r, angle, squash }] }, bottom ball first
+let falling = [];       // { x, y, vx, vy, r, angle }
+let powder = [];        // loose bits of snow
+let held = null;
+let pointer = { x: 0, y: 0 };
+let wind = 0, gust = 0;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ground = H * .78;
+  const n = Math.ceil(W / COL) + 1;
+  snow = Array.from({ length: n }, (_, i) => snow[i] ?? 26 + Math.sin(i / 11) * 5);
+  flakes = Array.from({ length: Math.min(420, W / 3.5) }, () => newFlake(true));
+  for (const s of stacks) s.x = Math.min(s.x, W - 20);
+}
+
+// z is depth: near flakes are bigger and faster, far ones never land on the ledge
+function newFlake(anywhere) {
+  const z = Math.random() * .7 + .3;
+  return {
+    x: Math.random() * W,
+    y: anywhere ? Math.random() * ground : -8,
+    z, r: z * z * 2.8 + .5,
+    vx: 0, vy: z,
+    phase: Math.random() * 6.28,
+    swirl: Math.random() * .002 + .001
+  };
+}
+
+const column = x => Math.max(0, Math.min(snow.length - 1, Math.round(x / COL)));
+const surface = x => ground - snow[column(x)];
+
+function deposit(x, amount, spread = 3) {
+  const i = column(x);
+  for (let d = -spread; d <= spread; d++) {
+    const j = i + d;
+    if (j >= 0 && j < snow.length && snow[j] < MAX_DEPTH) snow[j] += amount * (spread + 1 - Math.abs(d)) / (spread + 1);
+  }
+}
+
+// Piles steeper than the angle of repose avalanche to the neighbor column
+function settle() {
+  for (let pass = 0; pass < 2; pass++) {
+    for (let k = 0; k < snow.length - 1; k++) {
+      const i = pass ? snow.length - 2 - k : k;
+      const diff = snow[i] - snow[i + 1];
+      if (Math.abs(diff) > REPOSE) {
+        const moved = (Math.abs(diff) - REPOSE) * .25 * Math.sign(diff);
+        snow[i] -= moved;
+        snow[i + 1] += moved;
+      }
+    }
+  }
+}
+
+// A landing ball packs the snow under it and pushes some to the sides
+function dent(x, r, force) {
+  const i = column(x), reach = Math.ceil(r * .7 / COL);
+  let pushed = 0;
+  for (let j = i - reach; j <= i + reach; j++) {
+    if (j < 0 || j >= snow.length) continue;
+    const take = snow[j] * Math.min(.5, force * .03);
+    snow[j] -= take;
+    pushed += take;
+  }
+  for (const side of [-1, 1]) {
+    const j = i + side * (reach + 2);
+    for (let d = -1; d <= 1; d++) if (snow[j + d] !== undefined) snow[j + d] += pushed * .1;
+  }
+}
+
+function spray(x, y, count, speed) {
+  for (let i = 0; i < count && powder.length < 300; i++) {
+    powder.push({
+      x, y,
+      vx: (Math.random() - .5) * speed * 2,
+      vy: -Math.random() * speed,
+      r: Math.random() * 2 + .8,
+      life: 90
+    });
+  }
+}
+
+// Break the top ball of a stack into chunks and loose snow
+function crush(stack) {
+  const top = centers(stack).at(-1);
+  for (let i = 0; i < Math.min(60, top.r * 2); i++) {
+    const a = Math.random() * 6.28, d = Math.random() * top.r;
+    powder.push({
+      x: top.x + Math.cos(a) * d, y: top.y + Math.sin(a) * d,
+      vx: Math.cos(a) * (1 + Math.random() * 3), vy: -Math.random() * 4,
+      r: Math.random() * top.r * .14 + 1,
+      life: 120
+    });
+  }
+  deposit(top.x, top.r * .3, Math.ceil(top.r / COL));
+  stack.balls.pop();
+  stack.vx = 0;
+  if (!stack.balls.length) stacks.splice(stacks.indexOf(stack), 1);
+}
+
+// Where each ball of a stack sits
+function centers(stack) {
+  let y = surface(stack.x);
+  return stack.balls.map((b, i) => {
+    y -= b.r * (i === 0 ? .74 : .72);
+    const cy = y;
+    y -= b.r * .72;
+    return { x: stack.x, y: cy, r: b.r, angle: b.angle, squash: b.squash };
+  });
+}
+
+// ---------- Input: move to collect, click to drop. ----------
+let droppedAt = null;
+
+function move(e) {
+  if (e.target !== canvas) return;
+  pointer.x = e.clientX; pointer.y = e.clientY;
+  if (held) return;
+  if (droppedAt && Math.hypot(pointer.x - droppedAt.x, pointer.y - droppedAt.y) < 40) return;
+  droppedAt = null;
+  held = { x: pointer.x, y: pointer.y, r: 5, area: Math.PI * 25, angle: 0 };
+}
+addEventListener('pointermove', move);
+addEventListener('pointerdown', e => {
+  if (e.target !== canvas || e.button !== 0) return;
+  move(e);
+  // a mouse or pen click drops; a finger drops when lifted
+  if (e.pointerType !== 'touch' && held && held.r >= MIN_R) release();
+});
+
+function release() {
+  if (!held) return;
+  if (held.r >= MIN_R) falling.push({ x: held.x, y: held.y, vx: 0, vy: 0, r: held.r, angle: held.angle });
+  held = null;
+  droppedAt = { ...pointer };
+}
+addEventListener('pointerup', e => { if (e.pointerType === 'touch') release(); });
+
+document.getElementById('reset').onclick = () => {
+  stacks = []; falling = []; powder = []; held = null; droppedAt = { ...pointer };
+  snow = []; resize();
+};
+
+// ---------- Physics ----------
+let lastHeldX = 0, lastHeldY = 0;
+
+function update(t) {
+  if (Math.random() < .004) gust = (Math.random() - .5) * 2.4;
+  gust *= .992;
+  wind += (Math.sin(t / 5200) * .45 + gust - wind) * .02;
+
+  let stir = { x: 0, y: 0 };
+  if (held) {
+    const dx = pointer.x - held.x;
+    held.x = pointer.x;
+    const floor = surface(held.x) - held.r * .85;
+    held.y = Math.min(pointer.y, floor);
+    stir = { x: held.x - lastHeldX, y: held.y - lastHeldY };
+    const rolling = pointer.y >= floor - 12;
+    held.angle += dx / held.r * (rolling ? 1 : .15);
+
+    // Rolling picks snow up off the ground and leaves a track
+    if (rolling && dx !== 0 && held.r < MAX_R) {
+      const reach = Math.ceil(held.r * .6 / COL);
+      const i = column(held.x);
+      for (let j = i - reach; j <= i + reach; j++) {
+        if (j < 0 || j >= snow.length) continue;
+        const take = Math.min(snow[j], Math.abs(dx) * .12);
+        snow[j] -= take;
+        held.area += take * COL * .8;
+      }
+      held.r = Math.min(MAX_R, Math.sqrt(held.area / Math.PI));
+      if (Math.abs(dx) > 5) spray(held.x - Math.sign(dx) * held.r * .6, surface(held.x), 1, 2);
+    }
+    lastHeldX = held.x; lastHeldY = held.y;
+  }
+
+  for (const f of flakes) {
+    // air drag pulls each flake toward its drift and fall speed
+    const drift = wind * f.z * 1.6 + Math.sin(t * f.swirl + f.phase) * .45;
+    f.vx += (drift - f.vx) * .04;
+    f.vy += (.35 + f.z * 1.15 - f.vy) * .05;
+    if (held && Math.hypot(f.x - held.x, f.y - held.y) < held.r + 70) {
+      f.vx += Math.max(-20, Math.min(20, stir.x)) * .02;   // your movement stirs the air
+      f.vy += Math.max(-20, Math.min(20, stir.y)) * .02;
+    }
+    f.x = (f.x + f.vx * speed + W) % W;
+    f.y += f.vy * speed;
+
+    if (held && f.z > .5 && Math.hypot(f.x - held.x, f.y - held.y) < held.r + 14) {
+      held.area += 45;
+      held.r = Math.max(held.r, Math.min(MAX_R, Math.sqrt(held.area / Math.PI)));
+      Object.assign(f, newFlake(false));
+    } else if (f.z > .55 && f.y >= surface(f.x)) {
+      deposit(f.x, .2 * f.z);
+      Object.assign(f, newFlake(false));
+    } else if (f.y > ground || f.y < -20) {
+      Object.assign(f, newFlake(false));
+    }
+  }
+
+  settle();
+
+  for (let i = powder.length - 1; i >= 0; i--) {
+    const p = powder[i];
+    p.vy += .22; p.vx = p.vx * .98 + wind * .02;
+    p.x += p.vx; p.y += p.vy;
+    if (--p.life <= 0 || (p.vy > 0 && p.y >= surface(p.x))) {
+      deposit(p.x, p.r * .15, 1);
+      powder.splice(i, 1);
+    }
+  }
+
+  for (let k = falling.length - 1; k >= 0; k--) {
+    const b = falling[k];
+    b.vy = (b.vy + .45) * .995;
+    b.x = Math.max(b.r, Math.min(W - b.r, b.x + b.vx));
+    b.y += b.vy;
+    b.angle += b.vx / b.r;
+
+    let done = false, crushed = false;
+    for (const s of stacks) {
+      const c = centers(s), top = c.at(-1), dx = b.x - top.x, reach = top.r + b.r;
+      const heavier = b.r > top.r * 1.1;
+      if (Math.hypot(dx, b.y - top.y) > reach * .82 || b.y > top.y + (heavier ? b.r * .5 : 0)) continue;
+      // A clearly bigger ball smashes a smaller one and keeps falling
+      if (heavier && Math.abs(dx) < b.r * .8) {
+        crush(s);
+        b.vy *= .65;
+        crushed = true;
+        break;
+      }
+      // Rests if it is fairly centered and not bigger than what is below it
+      if (s.balls.length < 3 && Math.abs(dx) < top.r * .85 && b.r <= top.r * 1.1) {
+        s.balls.push({ r: b.r, angle: b.angle, squash: Math.min(.22, b.vy * .016) });
+        s.vx = 0;
+        spray(b.x, b.y + b.r * .8, Math.min(30, b.vy * 2), 3);
+        done = true;
+      } else {          // otherwise it glances off
+        const side = Math.sign(dx) || 1;
+        b.vx = side * (2 + Math.random());
+        b.vy = -Math.abs(b.vy) * .25;
+        b.y = Math.min(b.y, top.y - reach * .6);
+        spray(b.x, b.y, 6, 2);
+      }
+      break;
+    }
+    if (!done && !crushed && b.y >= surface(b.x) - b.r * .85) {
+      spray(b.x, surface(b.x), Math.min(45, b.vy * 3), 2 + b.vy * .2);
+      dent(b.x, b.r, b.vy);
+      stacks.push({ x: b.x, vx: b.vx * .6, balls: [{ r: b.r, angle: b.angle, squash: Math.min(.25, b.vy * .018) }] });
+      done = true;
+    }
+    if (done) falling.splice(k, 1);
+  }
+
+  for (const s of stacks) {
+    for (const b of s.balls) b.squash *= .88;
+    if (s.balls.length > 1) continue;
+    // A lone ball rolls down slopes and slows with friction
+    const b = s.balls[0];
+    const slope = (surface(s.x + b.r * .6) - surface(s.x - b.r * .6)) / (b.r * 1.2);
+    if (Math.abs(slope) > .18) s.vx += slope * .25;
+    s.vx *= .9;
+    if (Math.abs(s.vx) < .03) s.vx = 0;
+    s.x = Math.max(b.r, Math.min(W - b.r, s.x + s.vx));
+    b.angle += s.vx / b.r;
+  }
+}
+
+// ---------- Draw ----------
+function circle(x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function ball({ x, y, r, angle = 0, squash = 0 }) {
+  ctx.save();
+  ctx.translate(x, y + r * squash);
+  ctx.scale(1 + squash, 1 - squash);
+  ctx.save();
+  ctx.rotate(angle);
+  if (ready(art.snowball)) ctx.drawImage(art.snowball, 19, 36, 982, 963, -r, -r, r * 2, r * 2);
+  else circle(0, 0, r, '#eef1f8');
+  ctx.restore();
+  // shading stays put while the texture turns
+  const g = ctx.createRadialGradient(-r * .35, -r * .35, r * .2, 0, 0, r);
+  g.addColorStop(0, 'rgba(255,255,255,.35)');
+  g.addColorStop(.6, 'rgba(255,255,255,0)');
+  g.addColorStop(1, 'rgba(60,85,140,.28)');
+  circle(0, 0, r * .99, g);
+  ctx.restore();
+}
+
+// ---------- Stacked balls ----------
+// Each ball stays round. It reads as one snowman because the upper ball presses into
+// the lower one: a flat seat and a soft shadow under it.
+function fused(c) {
+  c.forEach((b, i) => {
+    if (i === 0) return ball(b);
+    const under = c[i - 1];
+    // where the two circles cross, and half the width of the contact
+    const d = under.y - b.y;
+    const t = (d * d + under.r * under.r - b.r * b.r) / (2 * d);
+    const half = Math.sqrt(Math.max(0, under.r * under.r - t * t));
+    const seat = under.y - t + b.r * .06;
+
+    // shadow the upper ball casts on the lower one
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(under.x, under.y, under.r * .99, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.translate(under.x + half * .12, seat + b.r * .06);
+    ctx.scale(1, .42);
+    const g = ctx.createRadialGradient(0, 0, half * .4, 0, 0, half * 1.35);
+    g.addColorStop(0, 'rgba(45,66,120,.6)');
+    g.addColorStop(.6, 'rgba(45,66,120,.3)');
+    g.addColorStop(1, 'rgba(45,66,120,0)');
+    circle(0, 0, half * 1.35, g);
+    ctx.restore();
+
+    // the upper ball, flattened a little where it sits
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(b.x - b.r * 1.3, b.y - b.r * 1.3);
+    ctx.lineTo(b.x + b.r * 1.3, b.y - b.r * 1.3);
+    ctx.lineTo(b.x + b.r * 1.3, seat - b.r * .25);
+    ctx.lineTo(b.x + half, seat - b.r * .04);
+    ctx.quadraticCurveTo(b.x, seat + b.r * .14, b.x - half, seat - b.r * .04);
+    ctx.lineTo(b.x - b.r * 1.3, seat - b.r * .25);
+    ctx.closePath();
+    ctx.clip();
+    ball(b);
+    ctx.restore();
+
+  });
+}
+
+function part(img, crop, x, y, w, h, angle = 0, flip = 1, ax = .5, ay = .5) {
+  if (!ready(img)) return;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(flip, 1);
+  ctx.rotate(angle);
+  ctx.drawImage(img, ...crop, -w * ax, -h * ay, w, h);
+  ctx.restore();
+}
+
+let hatTurn = 0;    // every other finished snowman gets a cap
+function snowman(c, hasCap) {
+  const [base, body, head] = c, r = head.r;
+  for (const side of [-1, 1]) {   // arms go behind the body
+    const len = body.r * 1.7;
+    part(art.arm, [28, 336, 971, 368], body.x + side * body.r * .7, body.y, len, len * .38, -.4, side, 0, .6);
+  }
+  fused(c);
+  for (const dy of [0, .3, .6]) circle(body.x, body.y + body.r * dy, body.r * .08, '#242833');
+  part(art.scarf, [85, 260, 852, 742], head.x, head.y + r * .55, r * 1.9, r * 1.55, 0, 1, .5, 0);
+  circle(head.x - r * .32, head.y - r * .12, r * .11, '#1d2029');
+  circle(head.x + r * .32, head.y - r * .12, r * .11, '#1d2029');
+  part(art.carrot, [240, 405, 773, 320], head.x, head.y + r * .16, r * 1.05, r * .43, .1, 1, .08, .5);
+  if (hasCap) part(art.hat, [74, 19, 868, 981], head.x, head.y - r * .42, r * 1.7, r * 1.9, -.08, 1, .5, .9);
+}
+
+function draw() {
+  const day = scene.day;
+  ctx.fillStyle = day ? '#a9d2f7' : '#070b1c';
+  ctx.fillRect(0, 0, W, H);
+  if (ready(scene.img)) {
+    const k = Math.max(W / scene.img.naturalWidth, (ground + 8) / scene.img.naturalHeight);
+    const w = scene.img.naturalWidth * k, h = scene.img.naturalHeight * k;
+    ctx.drawImage(scene.img, (W - w) / 2, ground + 8 - h, w, h);
+  }
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = day ? '#17284a' : '#eef1f8';
+  ctx.font = `${Math.min(56, W / 11)}px Georgia, serif`;
+  ctx.fillText('Snow day?', W / 2, H * .3);
+
+  for (const s of stacks) {
+    const c = centers(s);
+    if (c.length === 3) snowman(c, s.cap ??= hatTurn++ % 2 === 0); else fused(c);
+  }
+
+  // drawn over the stacks so their bases are buried in it
+  snowpack(day, performance.now());
+
+  for (const s of stacks) {   // contact shadow on the snow
+    const r = s.balls[0].r;
+    ctx.save();
+    ctx.translate(s.x + r * .15, surface(s.x) + 2);
+    ctx.scale(1, .16);
+    const g = ctx.createRadialGradient(0, 0, r * .3, 0, 0, r * 1.15);
+    g.addColorStop(0, 'rgba(60,85,140,.35)');
+    g.addColorStop(1, 'rgba(60,85,140,0)');
+    circle(0, 0, r * 1.15, g);
+    ctx.restore();
+  }
+
+  for (const b of falling) ball(b);
+  for (const p of powder) circle(p.x, p.y, p.r, '#f4f7ff');
+  if (held) {
+    ball(held);
+  }
+
+  for (const f of flakes) {
+    if (day) circle(f.x + 1, f.y + 1, f.r, 'rgba(70,105,160,.25)');
+    circle(f.x, f.y, f.r, `rgba(255,255,255,${.35 + f.z * .6})`);
+  }
+
+  ctx.fillStyle = day ? '#2b3b60' : '#dde5f8';
+  ctx.font = '15px system-ui, sans-serif';
+  ctx.fillText('Move to catch snow or roll it on the ground. Click to drop. Stack big, medium, small.', W / 2, Math.min(H - 24, ground + 96), W - 24);
+}
+
+// Fixed 60 steps a second, so physics run the same on fast screens
+let last = 0, lag = 0;
+function loop(t) {
+  lag += Math.min(100, t - last); last = t;
+  while (lag >= 1000 / 60) { update(t); lag -= 1000 / 60; }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
